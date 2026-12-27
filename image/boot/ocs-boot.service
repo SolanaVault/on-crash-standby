@@ -1,0 +1,12 @@
+[Unit]
+Description=OCS: prepare this server and start Firedancer on a throwaway key
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/ocs/boot/ocs-boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

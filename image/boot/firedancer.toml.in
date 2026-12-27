@@ -1,0 +1,38 @@
+# Config of the emergency server. @...@ is filled in at boot by ocs-boot. It starts on a throwaway identity; the
+# staked key is only given to it at a takeover (firedancer set-identity).
+name = "ocs"
+user = "firedancer"
+# report to the Firedancer team, under the staked identity from the takeover on. The Solana Foundation Delegation
+# Program requires validators to report metrics
+telemetry = true
+[paths]
+    base = "/mnt/ocs/ledger"
+    identity_key = "/run/ocs/key/junk.json"
+    vote_account = "@VOTE_ACCOUNT@"
+[log]
+    path = "/mnt/ocs/ledger/firedancer.log"
+    level_logfile = "INFO"    # ocs-agent reads the bank hash results from it
+[gossip]
+    entrypoints = [ @ENTRYPOINTS@ ]
+    host = "@PUBLIC_IP@"
+[snapshots]
+    max_full_snapshots_to_keep = 0
+    max_incremental_snapshots_to_keep = 0
+    [snapshots.sources]
+        servers = [ "http://127.0.0.1:8900" ]
+        [snapshots.sources.gossip]
+            allow_any = false
+[consensus]
+    expected_genesis_hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"    # mainnet
+[net]
+    provider = "socket"
+    interface = "@INTERFACE@"
+[layout]
+    net_tile_count = 4
+[tiles.gui]
+    enabled = false
+[tiles.rpc]
+    enabled = true
+    rpc_listen_address = "127.0.0.1"
+[failover]
+    enabled = false

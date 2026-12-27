@@ -1,0 +1,10 @@
+[Unit]
+Description=Firedancer (OCS emergency server)
+
+[Service]
+ExecStart=/opt/ocs/firedancer/firedancer run --config /run/ocs/firedancer.toml
+TimeoutStopSec=120
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+# never restart by itself: after a takeover, a restart would silently be back on the throwaway key
+Restart=no

@@ -1,0 +1,12 @@
+# replaces cloud-init and netplan: DHCP on the one network card, whatever its name is
+[Match]
+Driver=ena
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPv4]
+RouteMetric=100
+UseMTU=yes

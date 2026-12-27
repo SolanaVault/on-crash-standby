@@ -1,0 +1,13 @@
+[Unit]
+Description=OCS agent: reports to the watcher, takes the key after a claim
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 600); do [ -e /run/ocs/instance-id ] && exit 0; sleep .1; done; exit 1'
+ExecStart=/usr/bin/python3 -u /opt/ocs/boot/ocs_agent.py
+Restart=always
+RestartSec=1
+LimitCORE=0
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

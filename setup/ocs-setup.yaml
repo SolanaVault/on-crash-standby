@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  on-crash-standby, one-time setup. Creates the role you deploy OCS with, a limited role for CloudFormation, a permissions
+  boundary for every role OCS creates, and the bucket for its files. Once per account and region. Replaces "cdk bootstrap" (which would need admin rights).
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: ARN of the IAM user or role that may use the deploy role, e.g. arn:aws:iam::123456789012:user/me
+    AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "ocs-assets-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration: {Rules: [{Status: Enabled, ExpirationInDays: 365}]}
+
+  # The most any role made by the OCS stack can ever do, whatever its own policy says.
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "ocs-boundary-${AWS::Region}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Action: ["s3:GetObject*", "s3:GetBucket*", "s3:List*"], Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]}
+          - {Effect: Allow, Action: ["dynamodb:*Item", "dynamodb:Scan", "dynamodb:Query", "dynamodb:DescribeTable"], Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ocs-*"}
+          - {Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ocs-*"}
+          - {Effect: Allow, Action: "kms:Decrypt", Resource: "*", Condition: {StringEquals: {"kms:ViaService": !Sub "secretsmanager.${AWS::Region}.amazonaws.com"}}}
+          - {Effect: Allow, Action: "ssm:GetParameter*", Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ocs/*"}
+          - {Effect: Allow, Action: "sns:Publish", Resource: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:ocs-*"}
+          - {Effect: Allow, Action: "cloudwatch:PutMetricData", Resource: "*"}
+          - {Effect: Allow, Action: ["ec2:RunInstances", "ec2:CreateTags", "ec2:TerminateInstances", "ec2:DescribeInstances"], Resource: "*"}
+          - {Effect: Allow, Action: "iam:PassRole", Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-server"}
+
+  # CloudFormation works with this role while it creates the OCS stack.
+  ExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "ocs-cfn-exec-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: cloudformation.amazonaws.com}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: ocs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ["s3:GetObject*", "s3:GetBucket*", "s3:List*"], Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]}
+              - Sid: Network
+                Effect: Allow
+                Action: ["ec2:Describe*", "ec2:*Vpc", "ec2:*VpcAttribute", "ec2:*Subnet", "ec2:*SubnetAttribute", "ec2:*InternetGateway", "ec2:*RouteTable", "ec2:*Route", "ec2:*SecurityGroup", "ec2:*SecurityGroupIngress", "ec2:*SecurityGroupEgress", "ec2:*LaunchTemplate", "ec2:*LaunchTemplateVersion", "ec2:GetLaunchTemplateData", "ec2:CreateTags", "ec2:DeleteTags", "ec2:RunInstances"]
+                Resource: "*"
+                Condition: {StringEquals: {"aws:RequestedRegion": !Ref "AWS::Region"}}
+              - {Effect: Allow, Action: "autoscaling:*", Resource: "*", Condition: {StringEquals: {"aws:RequestedRegion": !Ref "AWS::Region"}}}
+              - {Effect: Allow, Action: "dynamodb:*", Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ocs-*"}
+              - {Effect: Allow, Action: "sns:*", Resource: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:ocs-*"}
+              - {Effect: Allow, Action: "cloudwatch:*Alarm*", Resource: "*"}
+              - {Effect: Allow, Action: "cloudwatch:*TagResource", Resource: "*"}
+              - {Effect: Allow, Action: ["ssm:*Parameter*", "ssm:*TagsToResource", "ssm:*TagsFromResource"], Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ocs/*"}
+              - {Effect: Allow, Action: "ssm:GetParameters", Resource: !Sub "arn:aws:ssm:${AWS::Region}::parameter/aws/service/*"}
+              - Sid: KeyStoreWithoutReading
+                Effect: Allow
+                Action: ["secretsmanager:CreateSecret", "secretsmanager:DeleteSecret", "secretsmanager:DescribeSecret", "secretsmanager:UpdateSecret", "secretsmanager:TagResource", "secretsmanager:UntagResource", "secretsmanager:*ResourcePolicy"]
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ocs-*"
+              - {Effect: Allow, Action: "secretsmanager:GetRandomPassword", Resource: "*"}
+              - {Effect: Allow, Action: ["kms:CreateKey", "kms:TagResource", "kms:UntagResource", "kms:DescribeKey", "kms:EnableKeyRotation", "kms:GetKey*", "kms:PutKeyPolicy", "kms:ScheduleKeyDeletion", "kms:ListResourceTags", "kms:GenerateDataKey", "kms:UpdateKeyDescription"], Resource: "*", Condition: {StringEquals: {"aws:RequestedRegion": !Ref "AWS::Region"}}}
+              - Sid: RolesOnlyWithTheBoundary
+                Effect: Allow
+                Action: ["iam:CreateRole", "iam:PutRolePolicy", "iam:PutRolePermissionsBoundary"]
+                Resource: [!Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-server", !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-watcher", !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-builder"]
+                Condition: {StringEquals: {"iam:PermissionsBoundary": !Ref Boundary}}
+              - Sid: OtherRoleActions
+                Effect: Allow
+                Action: ["iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole", "iam:DeleteRole", "iam:DeleteRolePolicy", "iam:TagRole", "iam:UntagRole", "iam:UpdateRoleDescription", "iam:PassRole"]
+                Resource: [!Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-server", !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-watcher", !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-builder"]
+              - {Effect: Allow, Action: "iam:*InstanceProfile*", Resource: !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/ocs-*"}
+
+  # You (TrustedPrincipalArn) work with this role: deploy, build images, run the ocs command. It can store the
+  # validator key but not read it back.
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "ocs-deploy-${AWS::Region}"
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {AWS: !Ref TrustedPrincipalArn}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: ocs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: "cloudformation:*", Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/ocs-*"}
+              - {Effect: Deny, Action: "cloudformation:*", Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/ocs-setup/*"}
+              - {Effect: Allow, Action: ["cloudformation:ValidateTemplate", "cloudformation:GetTemplateSummary", "cloudformation:ListStacks"], Resource: "*"}
+              - {Effect: Allow, Action: "iam:PassRole", Resource: !GetAtt ExecRole.Arn}
+              - {Effect: Allow, Action: ["s3:GetObject*", "s3:PutObject*", "s3:List*", "s3:GetBucket*", "s3:GetEncryptionConfiguration", "s3:AbortMultipartUpload"], Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]}
+              - {Effect: Allow, Action: ["dynamodb:*Item", "dynamodb:Scan", "dynamodb:Query"], Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ocs-*"}
+              - {Effect: Allow, Action: ["secretsmanager:PutSecretValue", "secretsmanager:DescribeSecret"], Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ocs-*"}
+              - {Effect: Allow, Action: ["kms:GenerateDataKey", "kms:Encrypt"], Resource: "*", Condition: {StringEquals: {"kms:ViaService": !Sub "secretsmanager.${AWS::Region}.amazonaws.com"}}}
+              - {Effect: Allow, Action: ["ssm:GetParameter*", "ssm:PutParameter"], Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ocs/*"}
+              - {Effect: Allow, Action: ["ec2:Describe*", "ec2:GetConsoleOutput", "servicequotas:GetServiceQuota"], Resource: "*"}
+              - Sid: BuildServer
+                Effect: Allow
+                Action: "ec2:RunInstances"
+                Resource: "*"
+                Condition: {ArnLike: {"ec2:LaunchTemplate": !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"}, Bool: {"ec2:IsLaunchTemplateResource": "true"}}
+              - {Effect: Allow, Action: "iam:PassRole", Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/ocs-*-builder"}
+              - {Effect: Allow, Action: ["ec2:TerminateInstances", "ec2:DeregisterImage", "ec2:DeleteSnapshot"], Resource: "*", Condition: {StringLike: {"aws:ResourceTag/ocs": "*"}}}
+              - {Effect: Allow, Action: "ec2:CreateImage", Resource: "*"}
+              - {Effect: Allow, Action: "ec2:CreateTags", Resource: "*", Condition: {StringEquals: {"ec2:CreateAction": ["RunInstances", "CreateImage"]}}}
+
+Outputs:
+  DeployRoleArn: {Value: !GetAtt DeployRole.Arn}

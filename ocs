@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""ocs - on-crash standby
+
+Set up:      ocs deploy                     create or update everything in AWS (reads ocs.config.json)
+             ocs put-key FILE               store the staked identity in AWS (checked against stakedIdentity)
+             ocs build-image standard|fast  build the server image in your account and use it from now on
+             ocs use-image AMI              use an image you built earlier
+             ocs drill                      full rehearsal with a throwaway key, your validator keeps voting
+Look:        ocs status        ocs log
+Operate:     ocs mode alert|drill|auto      alert: only e-mail. drill: also order servers, never move the key. auto: everything
+             ocs pause 2h|hold ocs resume   before planned maintenance (always pause before you restart your validator)
+After a takeover, when your own validator is repaired, runs on its junk key and has caught up:
+             ocs return --history FILE [--then "COMMAND"]   emergency server gives the key up, then COMMAND runs here
+             ocs reset                      delete the emergency server and watch again, in mode alert
+Remove:      ocs destroy
+"""
+import base64, json, os, pathlib, re, subprocess, sys, time
+
+ROOT = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "image/boot")); sys.dont_write_bytecode = True
+
+
+def die(m): sys.exit("ocs: " + m)
+
+
+def config(file=None):
+    f = pathlib.Path(file or os.environ.get("OCS_CONFIG") or ROOT / "ocs.config.json").resolve()
+    if not f.exists(): die(f"{f} not found: copy ocs.config.example.json and fill it in")
+    c = json.loads(f.read_text())
+    if not re.fullmatch("[a-z][a-z0-9-]{0,15}", c.get("name", "")): die(f"{f}: name is missing or not valid, for example my-validator")
+    return f, c
+
+
+def aws(*a, **k):
+    p = subprocess.run(["aws", "--region", C["region"], "--output", "json", *a], capture_output=True, text=True, **k)
+    if p.returncode: raise RuntimeError(p.stderr.strip()[-600:])
+    return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+HOLD = 9_999_999_999      # paused until "ocs resume"
+enc = lambda v: {"N": str(v)} if isinstance(v, int) else {"S": v}
+dec = lambda x: {k: int(v["N"]) if "N" in v else v.get("S") for k, v in x.items()} if x else None
+def get(id): return dec(aws("dynamodb", "get-item", "--consistent-read", "--table-name", N, "--key", json.dumps({"id": {"S": id}})).get("Item"))
+def put(id, **v): aws("dynamodb", "put-item", "--table-name", N, "--item", json.dumps({"id": {"S": id}, **{k: enc(x) for k, x in v.items()}}))
+def delete(id): aws("dynamodb", "delete-item", "--table-name", N, "--key", json.dumps({"id": {"S": id}}))
+
+
+def update(id, need=None, **v):
+    a = ["--update-expression", "SET " + ", ".join(f"#{i}=:{i}" for i in range(len(v)))]
+    x = {f":{i}": enc(b) for i, b in enumerate(v.values())}; n = {f"#{i}": k for i, k in enumerate(v)}
+    if need: a += ["--condition-expression", "#need=:need"]; x[":need"] = enc(need[1]); n["#need"] = need[0]
+    aws("dynamodb", "update-item", "--table-name", N, "--key", json.dumps({"id": {"S": id}}), *a, "--expression-attribute-names", json.dumps(n), "--expression-attribute-values", json.dumps(x))
+
+
+def outputs(): return {o["OutputKey"]: o["OutputValue"] for o in aws("cloudformation", "describe-stacks", "--stack-name", N)["Stacks"][0].get("Outputs", [])}
+def confirm(text, word):
+    print(f"Validator {C['name']}, vote account {C['voteAccount']}\n{text}")
+    if input(f"Type {word} to continue: ").strip() != word: die("stopped, nothing changed")
+
+
+def cdk(*a):
+    if not (ROOT / "cdk/node_modules/aws-cdk").exists(): subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=ROOT / "cdk", check=True)
+    env = {**os.environ, "CDK_DISABLE_CLI_TELEMETRY": "true", "OCS_CONFIG": str(F), "AWS_REGION": C["region"]}
+    return subprocess.run(["npx", "cdk", *a, "--no-notices", "--role-arn", f"arn:aws:iam::{C['account']}:role/ocs-cfn-exec-{C['region']}", "--output", f"cdk.out/{N}"], cwd=ROOT / "cdk", env=env).returncode
+
+
+def deploy(*a):
+    if cdk("deploy", N, "--require-approval", "never", *a): sys.exit(1)
+    print("waiting for the watcher to report ..."); t = time.time()
+    while time.time() - t < 300:       # an unchanged watcher keeps reporting; a new one needs a minute or two
+        w = get("watcher")
+        if w and time.time() - w["at"] < 15: status(); return
+        time.sleep(5)
+    die("deployed, but the watcher does not report: look at the console output of the server " + N + "-watcher")
+
+
+def destroy():
+    if get("claim"): die("the emergency server holds your key: first ocs return and ocs reset")
+    if get("server"): die("an emergency server is running: wait or run ocs mode alert first")
+    confirm("This deletes the watcher, the stored key and everything else OCS has in AWS (not its images).", "destroy"); sys.exit(cdk("destroy", N, "--force"))
+
+
+def put_key(file):
+    from ocs_agent import b58
+    try: k = bytes(json.loads(pathlib.Path(file).read_text()))
+    except OSError as e: die(f"cannot read {file}: {e.strerror}")
+    except (ValueError, TypeError): die(f"{file} is not a Solana key file (a list of 64 numbers)")
+    if len(k) != 64 or b58(k[32:]) != C["stakedIdentity"]: die(f"{file} is not the key of stakedIdentity {C['stakedIdentity']}")
+    # through stdin: never on a command line or in a second file
+    aws("secretsmanager", "put-secret-value", "--secret-id", outputs()["SecretArn"], "--secret-string", "file:///dev/stdin", input=json.dumps(list(k)))
+    update("control", key_stored=int(time.time())); print("stored. Only the emergency server can read it.")
+
+
+def build_image(mode="standard"):
+    if mode not in ("standard", "fast"): die("standard or fast?")
+    sys.exit(subprocess.run([str(ROOT / "image/build-image.sh"), C["name"], mode, C["region"], outputs()["Zones"]]).returncode)
+
+
+def use_image(ami):
+    """An image has no settings and no keys in it, so one that was built earlier can be used again."""
+    if not re.fullmatch("ami-[0-9a-f]+", ami): die("for example: ocs use-image ami-0123456789abcdef0")
+    i = aws("ec2", "describe-images", "--owners", "self", "--image-ids", ami)["Images"]
+    if not i or not any(t["Key"] == "ocs" for t in i[0].get("Tags", [])): die(f"{ami} is not an OCS image of this account")
+    aws("ssm", "put-parameter", "--name", f"/ocs/{C['name']}/image", "--value", ami, "--overwrite"); print("the next emergency server uses", ami)
+
+
+def ago(t): s = int(time.time() - float(t)); return f"{s} s ago" if s < 120 else f"{s//60} min ago" if s < 7200 else f"{s//3600} h ago"
+
+
+def status():
+    c, w, s, k, d = (get(x) or {} for x in ("control", "watcher", "server", "claim", "drill")); now = time.time()
+    m = c.get("mode", "alert"); p = int(c.get("paused_until", 0))
+    print(f"validator {C['name']}, vote account {C['voteAccount']}")
+    print(f"mode      {m}" + (", PAUSED until ocs resume" if p == HOLD else f", PAUSED for another {int((p - now) / 60) + 1} min" if p > now else ""))
+    if not w or now - w["at"] > 30: print("watcher   NOT RUNNING" + (f", last seen {ago(w['at'])}" if w else ""))
+    else: print(f"watcher   {w['state']}, last vote slot {w['last_vote']}, silence {w['silence']} s, RPC servers answering {w['rpc_live']} of {w['rpc_total']}" + (f" ({w['rpc_errors']})" if w.get('rpc_errors') else ""))
+    print("key       " + ("stored" if c.get("key_stored") else "not stored (ocs put-key)"))
+    try: print("image     " + aws("ssm", "get-parameter", "--name", f"/ocs/{C['name']}/image")["Parameter"]["Value"].replace("none", "none (ocs build-image)"))
+    except RuntimeError as e: print("image    ", e)
+    if s:
+        print(f"server    {s['instance_id']} {s['type']} ({s['why']}), ordered {ago(s['ordered_at'])}, {s['state']}, slot {s.get('slot', '-')} of {s.get('tip', '-')}")
+        if s.get('blocks'): print('            ' + s['blocks'])
+        for x in (s.get("timeline", "") + s.get("errors", "")).splitlines(): print("            " + x[:180])
+    if k: print(f"TAKEOVER  {ago(k['at'])}, server {k['instance_id']}, {k['state']} {k.get('note', '')}")
+    if d: print(f"drill     {d['state']} {d.get('note', '')}")
+
+
+def log():
+    r = aws("dynamodb", "scan", "--table-name", N, "--filter-expression", "begins_with(id, :e)", "--expression-attribute-values", '{":e":{"S":"event#"}}')["Items"]
+    for e in sorted(map(dec, r), key=lambda e: e["id"])[-60:]: print(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(e["at"])), e["text"])
+
+
+def mode(m):
+    if m not in ("alert", "drill", "auto"): die("alert, drill or auto?")
+    if m == "auto":
+        if not (get("control") or {}).get("key_stored"): die("no key stored yet: ocs put-key FILE")
+        confirm("In mode auto OCS moves your staked key by itself. It can only be sure that your own validator has stopped voting\n"
+                "if the guard (guard/install.sh) runs on it, and if that validator always starts on its junk key.", "guarded")
+    update("control", mode=m); print("mode is", m)
+
+
+def pause(t="1h"):
+    if t == "hold": until = HOLD
+    else:
+        x = re.fullmatch(r"(\d+)([mh])", t) or die("for example: ocs pause 30m, ocs pause 2h, ocs pause hold (until ocs resume)")
+        s = int(x[1]) * (60 if x[2] == "m" else 3600)
+        if s > 86400: die("at most 24h, or: ocs pause hold")
+        until = int(time.time()) + s
+    update("control", paused_until=until); time.sleep(1)
+    # the claim cannot be written while paused, so this answer is final
+    if get("claim"): die("paused, but a takeover has already happened, see ocs status")
+    print("paused until ocs resume" if t == "hold" else f"paused for {t}")
+
+
+def resume(): update("control", paused_until=0); print("watching again")
+
+
+def drill():
+    if get("claim") or get("server") or get("drill"): die("something is already going on, see ocs status")
+    put("drill", state="wanted"); t = time.time(); last = ""; print("server ordered; it costs money for a few minutes. Your validator is not touched.")
+    while time.time() - t < 900:
+        time.sleep(2); d, s = get("drill"), get("server")
+        x = f"server {s['state']}, slot {s.get('slot', '-')} of {s.get('tip', '-')}" if s else ""
+        if d and d.get("note"): x += "; " + d["note"]
+        if x != last: print(f"{time.time() - t:5.0f} s  {x}"); last = x
+        if not d: break
+    log()
+
+
+def ret(a):
+    if a[:1] != ["--history"] or len(a) not in (2, 4) or len(a) == 4 and a[2] != "--then": die('use: ocs return --history FILE [--then "COMMAND"]')
+    c = get("claim") or die("no takeover to return from")
+    if c["state"] not in ("voting", "release", "released"): die(f"the emergency server is not voting yet: {c['state']} {c.get('note', '')}")
+    if c["state"] == "voting":
+        confirm("The emergency server stops voting. Your validator must be caught up, on its junk key, with the guard re-armed.", "return")
+        update("claim", need=("state", "voting"), state="release")
+    for _ in range(300):
+        c = get("claim")
+        if c["state"] == "released": break
+        time.sleep(.1)
+    else: die(f"no answer, the emergency server may still hold the key: {c.get('note', '')}")
+    if not c.get("history"): die("released, but without a vote history file. Wait two minutes before you use the key elsewhere.")
+    pathlib.Path(a[1]).write_bytes(base64.b64decode(c["history"])); print("the emergency server gave up the key; vote history in", a[1])
+    if len(a) == 4: sys.exit(subprocess.run(a[3], shell=True).returncode)
+    print("now give your validator the staked key, with this vote history")
+
+
+def reset():
+    c = get("claim")
+    if c and c["state"] != "released": confirm("The emergency server may hold your key and be your only voter. This deletes it.", "delete")
+    s = get("server") or c
+    update("control", mode="alert", paused_until=0)
+    if s:
+        aws("ec2", "terminate-instances", "--instance-ids", s["instance_id"]); aws("ec2", "wait", "instance-terminated", "--instance-ids", s["instance_id"])
+    for x in ("server", "drill", "claim"): delete(x)
+    print("reset. Mode is alert; use ocs mode auto when you are ready.")
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]; file = None
+    if a[:1] == ["--config"] and len(a) > 1: file, a = a[1], a[2:]
+    f = {"deploy": deploy, "put-key": put_key, "build-image": build_image, "use-image": use_image, "status": status, "log": log, "mode": mode, "pause": pause, "resume": resume, "drill": drill, "reset": reset, "destroy": destroy}
+    if not a or a[0] in ("-h", "--help", "help"): sys.exit(print(__doc__))
+    if a[0] not in f and a[0] != "return": die(f"unknown command {a[0]}, see ocs --help")
+    F, C = config(file); N = "ocs-" + C["name"]
+    try: ret(a[1:]) if a[0] == "return" else f[a[0]](*a[1:])
+    except RuntimeError as e: die(str(e))
+    except TypeError as e: die(f"wrong arguments, see ocs --help ({e})")

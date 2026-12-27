@@ -1,0 +1,23 @@
+[Unit]
+Description=OCS guard: gives up the staked key when votes stop landing
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -I /opt/ocs/guard/ocs_guard.py /etc/ocs/guard.json
+Restart=always
+RestartSec=200ms
+# a hanging guard is restarted; it remembers when the last vote landed
+WatchdogSec=6
+RuntimeDirectory=ocs-guard
+RuntimeDirectoryPreserve=yes
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=10
+OOMScoreAdjust=-1000
+MemoryDenyWriteExecute=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

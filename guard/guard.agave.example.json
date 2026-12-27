@@ -1,0 +1,9 @@
+{
+  "vote_account": "<VOTE_ACCOUNT>",
+  "staked_identity": "<STAKED_IDENTITY_PUBKEY>",
+  "local_rpc": "http://127.0.0.1:8899",
+  "rpc": ["http://127.0.0.1:8899", "<RPC_URL_1>", "<RPC_URL_2>"],
+  "to_junk": ["/bin/sh", "-c", "exec setpriv --reuid=<VALIDATOR_USER> --regid=<VALIDATOR_GROUP> --init-groups -- /opt/agave/active/agave-validator --ledger <LEDGER_DIR> set-identity < <JUNK_IDENTITY_JSON>"],
+  "is_running": ["pgrep", "-x", "agave-validator"],
+  "kill": ["systemctl", "kill", "-s", "SIGKILL", "<VALIDATOR_UNIT>"]
+}

@@ -1,0 +1,28 @@
+{
+  "vote_account": "<VOTE_ACCOUNT>",
+  "staked_identity": "<STAKED_IDENTITY_PUBKEY>",
+  "local_rpc": "http://127.0.0.1:8899",
+  "rpc": [
+    "<RPC_URL_1>",
+    "<RPC_URL_2>"
+  ],
+  "to_junk": [
+    "/opt/firedancer/bin/firedancer",
+    "set-identity",
+    "<JUNK_IDENTITY_JSON>",
+    "--config",
+    "<CONFIG_TOML>"
+  ],
+  "is_running": [
+    "pgrep",
+    "-x",
+    "firedancer"
+  ],
+  "kill": [
+    "systemctl",
+    "kill",
+    "-s",
+    "SIGKILL",
+    "<VALIDATOR_UNIT>"
+  ]
+}

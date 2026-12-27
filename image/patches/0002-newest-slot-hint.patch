@@ -1,0 +1,67 @@
+diff --git a/src/disco/repair/fd_repair_tile.c b/src/disco/repair/fd_repair_tile.c
+index 2cc56c1..605a779 100644
+--- a/src/disco/repair/fd_repair_tile.c
++++ b/src/disco/repair/fd_repair_tile.c
+@@ -3,6 +3,8 @@
+ #include "../../disco/topo/fd_topo.h"
+ #include "../../disco/fd_clock_tile.h"
+ #include <linux/futex.h>
++#include <fcntl.h>
++#include <unistd.h>
+ #include "generated/fd_repair_tile_seccomp.h"
+ #include "../../disco/shred/fd_shred_tile.h"
+ #include "fd_repair.h"
+@@ -168,6 +170,9 @@ struct fd_repair_tile {
+   /* Catchup */
+ 
+   ulong     cert_slot0;      /* staked: first cert slot, 0 if none yet */
++  ulong     tip_hint;        /* EXPERIMENT: cluster slot read from /run/fd-tip-slot at boot, 0 if none */
++  long      tip_hint_ts;     /* EXPERIMENT: when tip_hint was read */
++  int       logged_repair;
+   ulong     turbine_slot0;   /* unstaked: first turbine slot, 0 if none yet */
+   ulong     catchup_slot;    /* highest slot past the window with a verified cert (staked) or signed future shred (unstaked), 0 if none yet */
+   ulong     highest_fec_complete_slot; /* highest slot a FEC set completed for off the network, our leader sets excluded: the cluster tip, 0 if none yet */
+@@ -541,6 +546,8 @@ handle_shred( fd_repair_tile_t * ctx,
+   ctx->metrics->slot_current        = fd_ulong_if( slot>ctx->repair->root && fd_shred_sig_src( sig )<=SHRED_SIG_SRC_BAD_REPAIR, fd_ulong_max( ctx->metrics->slot_current, slot ), ctx->metrics->slot_current );
+   int turbine_first = slot>ctx->repair->root && slot<ctx->repair->root+ctx->repair->slot_max && fd_shred_sig_src( sig )==SHRED_SIG_SRC_TURBINE && !ctx->turbine_slot0;
+   ctx->turbine_slot0 = fd_ulong_if( turbine_first, slot, ctx->turbine_slot0 );
++  if( FD_UNLIKELY( turbine_first ) ) FD_LOG_NOTICE(( "first turbine shred, slot %lu", slot ));
++  if( FD_UNLIKELY( !ctx->logged_repair && fd_shred_sig_src( sig )==SHRED_SIG_SRC_REPAIR ) ) { ctx->logged_repair = 1; FD_LOG_NOTICE(( "first repaired shred, slot %lu", slot )); }
+   if( FD_UNLIKELY( slot<=ctx->repair->root || slot>=ctx->repair->root+ctx->repair->slot_max ) ) return; /* outside the window */
+ 
+   if( FD_UNLIKELY( turbine_first && !ctx->staked ) ) fd_repair_slot_catchup( ctx->repair, slot ); /* unstaked has no certs, turbine is untrusted so staked never does this */
+@@ -643,6 +650,8 @@ handle_snapshot( fd_repair_tile_t * ctx,
+   }
+   case FD_SSMSG_REPLAY_READY:
+     fd_repair_init( ctx->repair, ctx->snapshot_slot, &ctx->snapshot_blk_mr, report_block_received, ctx );
++    FD_LOG_NOTICE(( "repair starts at root %lu, tip hint %lu, staked %d", ctx->snapshot_slot, ctx->tip_hint, ctx->staked ));
++    if( ctx->tip_hint>ctx->snapshot_slot && ctx->tip_hint<ctx->snapshot_slot+ctx->repair->slot_max ) fd_repair_slot_catchup( ctx->repair, ctx->tip_hint );
+     break;
+   default:
+     FD_LOG_ERR(( "unexpected snapshot message %lu", fd_ssmsg_sig_message( sig ) ));
+@@ -1467,6 +1476,11 @@ next_deadline( fd_repair_tile_t * ctx ) {
+ 
+ static inline void
+ during_housekeeping( fd_repair_tile_t * ctx ) {
++  /* EXPERIMENT: until the first turbine shred names the tip, let it move at the cluster's pace (240 ms per slot, a little slower than real) */
++  if( FD_UNLIKELY( ctx->tip_hint && !ctx->turbine_slot0 && !ctx->staked && ctx->repair->root!=ULONG_MAX ) ) {
++    ulong tip = ctx->tip_hint + (ulong)( fd_long_max( fd_log_wallclock()-ctx->tip_hint_ts, 0L )/240000000L );
++    if( FD_LIKELY( tip>ctx->repair->catchup_slot && tip<ctx->repair->root+ctx->repair->slot_max ) ) fd_repair_slot_catchup( ctx->repair, tip );
++  }
+   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) fd_clock_tile_recal( ctx->clock );
+ 
+   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_UNHALT_PENDING ) ) {
+@@ -1518,6 +1532,13 @@ privileged_init( fd_topo_t const *      topo,
+   ulong rnonce_ss_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "rnonce_ss" );
+   FD_TEST( rnonce_ss_id!=ULONG_MAX );
+   memcpy( ctx->rnonce_ss, fd_topo_obj_laddr( topo, rnonce_ss_id ), sizeof(fd_rnonce_ss_t) );
++
++  int fd = open( "/run/fd-tip-slot", O_RDONLY );
++  if( fd>=0 ) {
++    char buf[ 32 ] = {0};
++    if( read( fd, buf, 31UL )>0 ) { ctx->tip_hint = fd_cstr_to_ulong( buf ); ctx->tip_hint_ts = fd_log_wallclock(); }
++    close( fd );
++  }
+ }
+ 
+ static void

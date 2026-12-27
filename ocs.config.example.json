@@ -1,0 +1,14 @@
+{
+  "name": "my-validator",
+  "account": "123456789012",
+  "region": "eu-central-1",
+  "zones": ["a", "b", "c"],
+  "voteAccount": "<VOTE_ACCOUNT>",
+  "stakedIdentity": "<STAKED_IDENTITY_PUBKEY>",
+  "alertEmail": "you@example.com",
+  "rpc": ["<RPC_URL_1>", "<RPC_URL_2>", "<RPC_URL_3>"],
+  "snapshotSources": ["<IP:PORT of an RPC server you trust>"],
+  "entrypoints": ["entrypoint.mainnet-beta.solana.com:8001", "entrypoint2.mainnet-beta.solana.com:8001", "entrypoint3.mainnet-beta.solana.com:8001"],
+  "instanceTypes": ["i7i.24xlarge", "r8id.24xlarge"],
+  "maxOrdersPerDay": 3
+}

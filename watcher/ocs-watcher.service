@@ -1,0 +1,19 @@
+[Unit]
+Description=OCS watcher
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 /opt/ocs/watcher/ocs_watcher.py /etc/ocs/watcher.json
+Restart=always
+RestartSec=1
+WatchdogSec=60
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target

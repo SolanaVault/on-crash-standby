@@ -1,0 +1,59 @@
+#!/bin/bash
+# ocs-boot: turn a freshly started server into a running Firedancer on a throwaway key, without outside help.
+# Settings come from the EC2 user data (KEY=value lines, written by the CDK stack). Wipes ONLY drives whose model is "Amazon EC2 NVMe Instance Storage": always empty on a new server.
+set -u
+conf=/run/ocs/firedancer.toml fd=/opt/ocs/firedancer/firedancer log=/run/ocs/timeline
+install -d -m 755 /run/ocs; install -d -m 700 -o firedancer -g firedancer /run/ocs/key; : > $log
+note() { echo "$(date -u +%T.%3N) up=$(cut -d' ' -f1 /proc/uptime) $*" >> $log; }
+die() { note "FAILED: $*"; echo "ocs-boot: $*" >&2; exit 1; }
+meta() { curl -sf -m 1 -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/$1"; }
+
+drives() { set -e
+  for _ in $(seq 100); do mapfile -t dev < <(lsblk -dn -o PATH,MODEL | awk '/Amazon EC2 NVMe Instance Storage/{print $1}'); [ ${#dev[@]} -ge 1 ] && break; sleep .1; done
+  [ ${#dev[@]} -ge 1 ]
+  if vgs ocs >/dev/null 2>&1; then vgchange -qay ocs >/dev/null      # a reboot: keep what is there
+  else
+    wipefs -qaf "${dev[@]}"; pvcreate -q -ff -y "${dev[@]}" >/dev/null; vgcreate -q ocs "${dev[@]}" >/dev/null
+    lvcreate -q -y -Wy -Zy -i ${#dev[@]} -I 256k -l 95%FREE -n ledger ocs >/dev/null; mkfs.xfs -q -f -K /dev/ocs/ledger
+  fi
+  install -d /mnt/ocs/ledger; mount -o noatime /dev/ocs/ledger /mnt/ocs/ledger; chown firedancer:firedancer /mnt/ocs/ledger; note "drives ready (${#dev[@]})"; }
+
+network() { set -e
+  for _ in $(seq 600); do nic=$(ip -4 -o route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'); [ -n "$nic" ] && break; sleep .02; done
+  for _ in $(seq 100); do token=$(curl -sf -m .3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60') && ip=$(meta meta-data/public-ipv4) && break; sleep .03; done
+  user=$(meta user-data); echo "$user" > /run/ocs/settings; meta meta-data/instance-id > /run/ocs/id.tmp; mv /run/ocs/id.tmp /run/ocs/instance-id
+  get() { sed -n "s/^$1=//p" <<<"$user" | head -1; }
+  vote=$(get VOTE_ACCOUNT) entry=$(get ENTRYPOINTS) sources=$(get SNAPSHOT_SOURCES)
+  [[ "$ip" =~ ^[0-9.]{7,15}$ && "$nic" =~ ^[a-z0-9]+$ ]] || { note "bad address '$ip' or interface '$nic'"; false; }
+  [[ "$vote" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]] || { note "bad VOTE_ACCOUNT"; false; }
+  [[ "$entry" =~ ^[A-Za-z0-9.-]+:[0-9]+(,[A-Za-z0-9.-]+:[0-9]+)*$ ]] || { note "bad ENTRYPOINTS"; false; }
+  [[ "$sources" =~ ^[0-9.]+:[0-9]+(,[0-9.]+:[0-9]+)*$ ]] || { note "bad SNAPSHOT_SOURCES"; false; }
+  for source in ${sources//,/ }; do      # the first one that answers
+    tip=$(curl -s -m 1 "http://$source" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]}' | grep -oP '"result":\K[0-9]+') && break
+    note "snapshot source $source does not answer"; tip=
+  done
+  [ -n "$tip" ] || { note "no snapshot source answers"; false; }
+  echo "$source" > /run/ocs/source
+  sed -e "s|@VOTE_ACCOUNT@|$vote|; s|@PUBLIC_IP@|$ip|; s|@INTERFACE@|$nic|; s|@ENTRYPOINTS@|\"${entry//,/\", \"}\"|" /opt/ocs/boot/firedancer.toml.in > $conf
+  if [ $fast = 1 ]; then printf '[snapshots.fast_boot]\n    enabled = true\n' >> $conf; fi
+  note "settings ready"; }
+
+identity() { set -e       # a new throwaway key on every boot. Firedancer wants a public address in the config, also for this
+  sed -e 's|@INTERFACE@|lo|; s|@PUBLIC_IP@|1.1.1.1|; s|@ENTRYPOINTS@||; s|@VOTE_ACCOUNT@||; s|^    path = .*|    path = ""|' /opt/ocs/boot/firedancer.toml.in > /run/ocs/keygen.toml
+  rm -f /run/ocs/key/junk.json; $fd keys new /run/ocs/key/junk.json --config /run/ocs/keygen.toml >/run/ocs/keygen.out 2>&1
+  chown firedancer:firedancer /run/ocs/key/junk.json; chmod 600 /run/ocs/key/junk.json; note "throwaway key made"; }
+
+fast=0; if grep -q '^mode fast' /opt/ocs/firedancer/BUILD-INFO; then fast=1; fi    # the patched version with instant boot
+note "start"; drives & a=$!; network & b=$!; identity & c=$!; cat $fd > /dev/null &
+wait $a || die "drives"; wait $b || die "network or settings"; wait $c || die "throwaway key: $(tail -1 /run/ocs/keygen.out 2>/dev/null | cut -c1-300)"
+for _ in $(seq 1500); do grep -q '^OPER_STATE=routable' /run/systemd/netif/state 2>/dev/null && break; sleep .02; done; note "network final"
+stages="hugetlbfs sysctl irq-affinity irq-balance kworkers cpuset console snapshots"
+# shellcheck disable=SC2086
+$fd configure init $stages --config $conf > /run/ocs/configure.log 2>&1 || die "configure: $(grep -aE "ERR|error" /run/ocs/configure.log | tail -2 | cut -c1-300)"
+grep -aoE "[0-9:]{8}\.[0-9]{3}.*(RUN|configuring|already|undo).*" /run/ocs/configure.log | sed -E "s/[0-9]{3,6} +main +[^ ]+/ /" | cut -c1-90 | awk '{print "    " $0}' | head -20 >> $log; note "configured"
+source=$(cat /run/ocs/source); systemd-run -q --unit=ocs-snapfan -p User=nobody /opt/ocs/snapfan serve "$source" 127.0.0.1:8900 32 32 96
+if [ $fast = 1 ]; then    # only the patched version reads this
+  tip=$(curl -s -m 1 "http://$source" -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"processed"}]}' | grep -oP '"result":\K[0-9]+' || true)
+  echo "${tip:-0}" > /run/fd-tip-slot; note "newest slot ${tip:-unknown}"
+fi
+systemctl start --no-block ocs-firedancer; note "Firedancer launched"
