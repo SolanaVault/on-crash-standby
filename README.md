@@ -5,6 +5,9 @@
 > **Status: beta.** Tested on mainnet with a staked key: a validator killed with SIGKILL had votes landing from AWS 41 seconds
 > later (fast image). See [test results](#test-results). Start in mode `alert`, then `drill`. Read [the known gaps](DESIGN.md#known-gaps-to-be-solved-or-accepted-openly) before `auto`.
 
+A community tool provided by Rockooor and the Vault. Tested on mainnet on **mesh**, with a real crash and its staked
+identity key (`meshRrDTME9cL2FSQ9E56EncfkZ7vL8apwcCFsw3o6Y`).
+
 [on-demand-standby (ODS)](https://github.com/SolanaVault/on-demand-standby) is for planned downtime: you start it.
 OCS is for crashes: it starts itself, in your own AWS account. You pay for a very small watcher all the time and for a
 big server only while you need it.
@@ -75,7 +78,7 @@ You are now in mode `alert`: OCS watches and only sends e-mail.
     ./ocs mode auto
 
 ## Test results
-All on mainnet, with one validator.
+All on mainnet, with one validator (mesh).
 
 | With the staked key | Image | Votes landing from AWS after |
 |---|---|---|
