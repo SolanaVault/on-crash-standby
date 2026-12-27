@@ -30,6 +30,10 @@ not vote at the same time, and the gaps that remain.
 
 ## Set up
 
+Get the code on the computer you deploy from, and later on your validator machine too (for the guard, step 5):
+
+    git clone https://github.com/SolanaVault/on-crash-standby && cd on-crash-standby
+
 **1. The AWS role, once, as an administrator of the account.** It creates the role `ocs-deploy-<REGION>` for all later steps; read
 [setup/ocs-setup.yaml](setup/ocs-setup.yaml) first. `cdk bootstrap` is not needed.
 
@@ -60,6 +64,9 @@ You are now in mode `alert`: OCS watches and only sends e-mail.
 **3. Build the server image** from source, in your account (see [image/](image/) for `standard` and `fast`):
 
     ./ocs build-image standard
+
+`fast` only works if your `snapshotSources` serve Firedancer's instant-boot stream, see
+[the snapshot server](image/README.md#the-snapshot-server).
 
 **4. Rehearse.** Orders a real server, lets it catch up, gives it a throwaway key and deletes it. Your validator is not touched.
 
@@ -117,6 +124,12 @@ Your old validator must not get the staked key back by itself. Repair it, start 
 Firedancer takes the file with `set-identity <KEY> --vote-history-file <FILE>`. Agave reads it from its ledger folder:
 save it there as `vote_history-<STAKED_IDENTITY_PUBKEY>.bin`, then run `agave-validator set-identity`.
 Start the guard's clock (`--rearm`) and `return` within 30 seconds, or the guard gives the key up again.
+
+## Where your key lives
+The staked key is encrypted in AWS Secrets Manager, in your account. Only the role of the emergency server may read it; there
+it stays in memory. The weak spot is an administrator of the AWS account, or anyone who steals the AWS access key you deploy
+with: they can deploy other rules and get at the key. OCS does not need that access key for a takeover, so do not leave it
+on a disk: [svi](https://github.com/SolanaVault/sealed-validator-identity) can seal it. You need it again for every `ocs` command.
 
 ## Costs
 Always: one t4g.nano with a public address, a small table, one secret, one alarm; about 11 dollars a month. In an

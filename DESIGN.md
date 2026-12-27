@@ -53,7 +53,8 @@ An AWS outage alone does not make the guard drop the key: it drops it when votes
 | `ocs-deploy-REGION` (you) | deploy, store the key, build images | read the key back |
 
 Every role is capped by the policy `ocs-boundary-REGION`. The server image has no SSH and no cloud-init, so nobody who can start
-a server can run commands on it through user data. An administrator of the AWS account can still get at everything.
+a server can run commands on it through user data. An administrator of the AWS account can still get at everything,
+and whoever has the deploy role can get at the staked key by deploying a changed version.
 
 ## Not done yet
 Blocks produced by the emergency server, a second snapshot source to compare with (see [image/](image/)), epoch change during a takeover, several regions.

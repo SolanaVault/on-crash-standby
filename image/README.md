@@ -40,6 +40,16 @@ Neither touches voting or keys.
 `helper/snapfan.rs` (one file, Rust standard library only) downloads the snapshot over many connections and hands it to
 Firedancer on the same machine.
 
+## The snapshot server
+
+`snapshotSources` in `ocs.config.json` names it as `IP:PORT`. `standard` needs normal full and incremental snapshots. `fast`
+also needs Firedancer's instant-boot stream, which few servers offer. This must answer with a redirect (302):
+
+    curl -sI http://<IP:PORT>/fast-boot-stream.tar.zst
+
+Our tests used [Snappie](https://snappie.sh) by Corvus Labs and DedicatedNodes, which serves both; its address is on that page.
+Thanks to them, and to the Firedancer team for instant boot: the fast times are not possible without either.
+
 ## Wrong data from the snapshot server
 
 **Use a snapshot server that you run yourself or trust, in both modes.** Firedancer (v26.11.5 and the fast version) checks the
