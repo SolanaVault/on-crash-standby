@@ -44,6 +44,7 @@ class Decider:
     _src: dict = field(default_factory=dict)
     _vote: int = -1
     _since: float = None        # start of the current silence; None = no trustworthy view
+    restarted: tuple = None     # (seconds of silence thrown away, servers that were not live): for the log only
 
     def sample(self, name, now, tip, last_vote):
         """One answer of one RPC server. Do not call this for failed requests."""
@@ -75,6 +76,8 @@ class Decider:
                 return "cancel"
             return None
         if len(live) < self.limits.quorum:
+            if self._since is not None:
+                self.restarted = now - self._since, [n for n, s in self._src.items() if now - s.tip_at > self.limits.fresh]
             self._since = None              # blind: the silence has to be observed again from zero
             return None
         if self._since is None:

@@ -10,8 +10,11 @@ class Fake:
     def get(self, id): x = self.items.get(id); return dict(x) if x else None
     def put(self, i): self.items[i["id"]] = dict(i)
     def delete(self, id): self.items.pop(id, None)
-    def count_order(self, day, limit): n = self.items.setdefault("day", {"n": 0}); n["n"] += 1; return n["n"] <= limit
-    def uncount_order(self, day): self.items["day"]["n"] -= 1
+    def count_order(self, day, limit):
+        n = self.items.setdefault("day#" + day, {"n": 0})
+        if n["n"] >= limit: return False        # like the real table: a refused order is not counted
+        n["n"] += 1; return True
+    def uncount_order(self, day): self.items["day#" + day]["n"] -= 1
     def image(self): return "ami-1"
     def claim(self, item, now):
         c = self.items.get("control", {})
@@ -30,7 +33,8 @@ class World:
         self.t, self.tip, self.vote, self.ready_after = 0.0, 1000, 1000, ready_after
         self.aws = Fake(control={"id": "control", "mode": mode}, watcher={"id": "watcher", "last_vote_at": 1_000_000, "last_vote": 1}, **items); self.start()
     def start(self): self.w = Watcher({"name": "my-validator", "vote": "V", "types": ["a", "b"], "subnets": ["x", "y"], "maxOrdersPerDay": 3}, self.aws, lambda: self.t, lambda: 1_000_000 + self.t)
-    def go(self, seconds, votes=True, halt=False):
+    def said(self, text): return sum(text in x.get("text", "") for x in self.aws.items.values())
+    def go(self, seconds, votes=True, halt=False, blind=()):
         for _ in range(int(seconds)):
             self.t += 1
             if not halt: self.tip += 4
@@ -40,7 +44,7 @@ class World:
                 s.setdefault("ready_at", str(self.w.wall())); s.update(state="ready", seen_at=str(self.w.wall()))
             d = self.aws.items.get("drill")
             if d and d["state"] == "claimed": d.update(state="done", done_at=str(self.w.wall()))
-            for i in range(3): self.w.d.sample(str(i), self.t, self.tip, self.vote)
+            for i in set(range(3)) - set(blind): self.w.d.sample(str(i), self.t, self.tip, self.vote)
             self.w.refresh(); self.w.step()
         return self
     @property
@@ -72,6 +76,37 @@ class T(unittest.TestCase):
         w = World(); w.w.last_vote_at = 0; w.go(100, False); self.assertEqual((w.aws.runs, w.claim), ([], None))
     def test_daily_limit(self):
         w = World(ready_after=9999).go(20).go(5000, False); self.assertEqual(len(w.aws.runs), 3); self.assertIsNone(w.claim)
+    def test_false_alarms_leave_the_orders_for_a_real_crash(self):
+        w = World().go(20)
+        for _ in range(8): w.go(10, False).go(20)
+        self.assertEqual((len(w.aws.runs), len(w.aws.killed)), (8, 8)); self.assertIsNone(w.claim); self.assertEqual(w.said("daily limit"), 0)
+        w.go(60, False); self.assertEqual(w.claim["instance_id"], "i-9")
+    def test_false_alarms_have_their_own_limit(self):
+        w = World().go(20)
+        for _ in range(40): w.go(10, False).go(20)
+        self.assertEqual(len(w.aws.runs), 23); self.assertGreater(w.said("daily limit"), 0)
+    def test_slow_cancel_uses_an_order(self):
+        w = World(ready_after=9999).go(20)
+        for _ in range(4): w.go(200, False).go(20)
+        self.assertEqual(len(w.aws.runs), 3)
+    def test_countdown_restart_is_logged(self):
+        w = World().go(20).go(20, False); self.assertEqual(w.said("countdown restarted"), 0)
+        w.go(6, False, blind=(0, 1)); self.assertEqual(w.said("countdown restarted"), 1); self.assertEqual(w.said("RPC server 1, server 2"), 1)
+        w.go(30, False); self.assertIsNone(w.claim); w.go(10, False); self.assertIsNotNone(w.claim)
+    def test_one_stalled_server_of_three_does_not_restart_it(self):
+        w = World().go(20).go(45, False, blind=(1,)); self.assertEqual(w.said("countdown restarted"), 0); self.assertIsNotNone(w.claim)
+    def test_backup_servers_are_asked_rarely_until_something_is_wrong(self):
+        w = World().go(20); x = w.w; x.hurry = x.worried(x.d.silence(w.t)); self.assertFalse(x.hurry)
+        self.assertFalse(x.due(w.t - 29)); self.assertTrue(x.due(w.t - 30))
+        w.go(3, False); self.assertTrue(x.worried(x.d.silence(w.t))); x.hurry = True; self.assertTrue(x.due(w.t))
+        w.go(5, False); self.assertTrue(x.worried(0)); w.go(5); self.assertFalse(x.worried(x.d.silence(w.t))); self.assertTrue(x.worried(None))
+    def test_answering_knows_the_slower_backup_servers(self):
+        w = World().go(1); x = w.w; x.c["rpc"] = ["a", "b"]; n = x.wall()
+        x.answers = {"0": n - 1, "1": n - 6, "2": n - 34, "3": n - 36}; self.assertEqual(x.answering(), 2)
+    def test_server_that_falls_behind_is_logged(self):
+        w = World(ready_after=10).go(20).go(20, False); self.assertEqual(w.said("emergency server is ready"), 1)
+        w.ready_after = 9999; w.aws.items["server"]["state"] = "behind"; w.go(40, False); self.assertIsNone(w.claim); self.assertEqual(w.said("emergency server is behind"), 1)
+        w.ready_after = 10; w.go(5, False); self.assertIsNotNone(w.claim)
     def test_no_capacity_then_capacity(self):
         w = World(); w.aws.refuse = True; w.go(20).go(300, False)
         self.assertEqual(sum("no server could" in x.get("text", "") for x in w.aws.items.values()), 1); w.aws.refuse = False; w.go(80, False); self.assertIsNotNone(w.claim)

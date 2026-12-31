@@ -14,6 +14,7 @@ need(/^[a-z][a-z0-9-]{0,15}$/.test(c.name) && !['setup', 'assets'].includes(c.na
 need(/^\d{12}$/.test(c.account), 'account must be your 12-digit AWS account number');
 need(pubkey.test(c.voteAccount) && pubkey.test(c.stakedIdentity), 'voteAccount and stakedIdentity must be public keys');
 need(Array.isArray(c.rpc) && c.rpc.length >= 2 && c.rpc.every((u: string) => /^https?:\/\/[^\s,]+$/.test(u)), 'rpc needs at least two URLs');
+need((c.rpcBackup ?? []).every((u: string) => /^https?:\/\/[^\s,]+$/.test(u)), 'rpcBackup must be a list of URLs');   // asked every 30 s, every second when something looks wrong
 need(c.snapshotSources?.length >= 1 && c.snapshotSources.every((s: string) => /^[0-9.]+:\d+$/.test(s)), 'snapshotSources needs at least one IP:PORT');
 need(c.entrypoints?.length >= 1 && c.entrypoints.every((s: string) => /^[A-Za-z0-9.-]+:\d+$/.test(s)), 'entrypoints must be HOST:PORT');
 need(c.instanceTypes?.length >= 1 && c.zones?.length >= 1, 'instanceTypes and zones must not be empty');
@@ -70,7 +71,7 @@ allow(serverRole, ['dynamodb:UpdateItem'], [table.tableArn], { 'ForAllValues:Str
 const image = new ssm.StringParameter(stack, 'Image', { parameterName: `/ocs/${c.name}/image`, stringValue: 'none',
   description: 'Image of the emergency server. Written by: ocs build-image' });
 const settings = ec2.UserData.custom([ `REGION=${c.region}`, `TABLE=${table.tableName}`, `SECRET=${secret.secretArn}`, `VOTE_ACCOUNT=${c.voteAccount}`,
-  `STAKED_IDENTITY=${c.stakedIdentity}`, `ENTRYPOINTS=${c.entrypoints.join(',')}`, `SNAPSHOT_SOURCES=${c.snapshotSources.join(',')}`, `RPC=${c.rpc.join(',')}`, '' ].join('\n'));
+  `STAKED_IDENTITY=${c.stakedIdentity}`, `ENTRYPOINTS=${c.entrypoints.join(',')}`, `SNAPSHOT_SOURCES=${c.snapshotSources.join(',')}`, `RPC=${[...c.rpc, ...(c.rpcBackup ?? [])].join(',')}`, '' ].join('\n'));
 const disk = (gb: number, fast = false): ec2.BlockDevice[] => [{ deviceName: '/dev/sda1', volume: ec2.BlockDeviceVolume.ebs(gb, {
   volumeType: ec2.EbsDeviceVolumeType.GP3, encrypted: undefined, deleteOnTermination: true, ...(fast ? { iops: 16000, throughput: 1000 } : {}) }) }];
 const server = new ec2.LaunchTemplate(stack, 'Server', {
@@ -109,7 +110,7 @@ for (const mode of ['standard', 'fast']) {
 // Watcher: one very small server; the auto scaling group replaces it if it dies.
 const code = new assets.Asset(stack, 'WatcherCode', { path: `${root}watcher`, exclude: ['__pycache__', '*.pyc'] });
 code.grantRead(watcherRole);
-const watcherConfig = JSON.stringify({ name: c.name, region: c.region, table: table.tableName, topic: topic.topicArn, vote: c.voteAccount, rpc: c.rpc,
+const watcherConfig = JSON.stringify({ name: c.name, region: c.region, table: table.tableName, topic: topic.topicArn, vote: c.voteAccount, rpc: c.rpc, rpcBackup: c.rpcBackup ?? [],
   template: server.launchTemplateId, image: image.parameterName, types: c.instanceTypes, subnets: vpc.publicSubnets.map(s => s.subnetId), maxOrdersPerDay: c.maxOrdersPerDay ?? 3 });
 const boot = ec2.UserData.forLinux();
 boot.addCommands('set -ex', '# 512 MB is enough for the watcher, but not for the package manager',

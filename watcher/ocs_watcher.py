@@ -9,6 +9,10 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from decide import Decider, WATCHING, ORDERED, TAKEOVER, DECLINED
 
 BOOT_LIMIT = 600        # s: a server that is not ready by then is replaced
+QUICK = 120             # s: an order cancelled within this time does not use up maxOrdersPerDay ...
+MAX_CANCELLED = 20      # ... but at most this many per day, because every order costs money
+MAX_NOTES = 40          # log lines per outage about what holds a takeover up
+BACKUP_EVERY = 30       # s between two questions to an rpcBackup server while all is well
 SEEN_ALIVE = 86400      # s: never act for a validator that has not voted in this time
 
 
@@ -83,8 +87,10 @@ class Watcher:
         elif self.server: self.d.state = ORDERED        # we were restarted in the middle of an outage
 
     def reset(self):
+        self.why = getattr(self, "why", {})
         self.d, self.claim, self.server, self.drill, self.control = Decider(), None, None, None, {}
         self.silent_note, self.launch_retry, self.refused = False, 0, False
+        self.phase, self.notes = None, 0
 
     def refresh(self):
         self.control = self.aws.get("control") or {}
@@ -129,6 +135,34 @@ class Watcher:
         self.launch_retry = self.clock() + 5
         if not self.refused: self.refused = True; self.tell("no server could be ordered, trying again every few seconds", "\n".join(errors)[:1500])
 
+    def refund(self, server):
+        """The votes came back quickly: false alarms must not use up the orders for a real crash."""
+        ordered = float(server["ordered_at"])
+        if server.get("why") == "drill" or self.wall() - ordered > QUICK: return
+        day = time.strftime("%Y-%m-%d", time.gmtime(ordered))
+        try:
+            if self.aws.count_order(day + "#cancelled", MAX_CANCELLED): self.aws.uncount_order(day)
+        except Exception as e: print("order not refunded:", repr(e)[:200], flush=True)
+
+    def note(self, text):
+        self.notes += 1
+        if self.notes <= MAX_NOTES: self.tell(text, mail=False)
+
+    def explain(self, restarted, quiet):
+        """Log what holds a takeover up. Decides nothing."""
+        if self.d.state != ORDERED: self.phase, self.notes = None, 0; return
+        if restarted:
+            bad = ", ".join(f"server {int(n) + 1}" + (f" ({self.why[n]})" if self.why.get(n) else "") for n in restarted[1])
+            self.note(f"countdown restarted after {restarted[0]:.0f} s: no fresh slots from RPC {bad}")
+        s = self.server
+        if not s: phase = None
+        elif s.get("state") == "ready" and not self.ready: phase = "ready, but it stopped reporting"
+        else: phase = s.get("state")
+        if phase == "ready" and quiet is not None and quiet > self.d.limits.takeover + 1: phase = "ready, but the RPC servers do not agree that the votes stopped"
+        if phase != self.phase:
+            self.phase = phase
+            if s: self.note(f"emergency server is {phase}, slot {s.get('slot', '-')} of {s.get('tip', '-')}, silence {'unknown' if quiet is None else f'{quiet:.0f} s'}")
+
     def drop_server(self, why):
         if not self.server: return
         id = self.server["instance_id"]; self.aws.terminate(id); self.aws.delete("server"); self.server = None
@@ -147,13 +181,16 @@ class Watcher:
             before, vote = self.d.state, self.d._vote
             a = self.d.step(now, ready=self.ready or not acting)
             tip, last, quiet = max((s.tip for s in self.d._src.values()), default=-1), self.d._vote, self.d.silence(now)
+            restarted, self.d.restarted = self.d.restarted, None
         if last > max(vote, self.seen_vote) and vote >= 0: self.last_vote_at = int(self.wall())
         self.seen_vote = max(self.seen_vote, last)
         if self.claim: return self.after_takeover(quiet)
         known = self.wall() - self.last_vote_at < SEEN_ALIVE
         if a in ("order", "takeover") and not known: self.d.decline(); return
         if a == "cancel":
-            if before == ORDERED or self.server: self.drop_server("votes are back")
+            server = self.server
+            if before == ORDERED or server: self.drop_server("votes are back")
+            if server: self.refund(server)
             self.tell("votes are landing again")
         elif a == "order":
             self.tell(f"no vote landed for {quiet:.0f} seconds", f"Mode: {mode}. Last vote: slot {last}.", mail=False)
@@ -170,6 +207,7 @@ class Watcher:
             elif not self.server and now >= self.launch_retry: self.launch("still no votes")
             else: self.check_server()
         elif self.drill or self.server: self.run_drill(tip)
+        if not a: self.explain(restarted, quiet)
 
     def take(self, tip, last):
         item = {"id": "claim", "instance_id": self.server["instance_id"], "at": str(self.wall()), "floor": tip, "last_vote": last, "state": "claimed"}
@@ -210,8 +248,20 @@ class Watcher:
             if not self.server: d.update(state="failed", note="server not ready"); self.aws.put(d)
 
     # ---- loops
-    def poll(self, name, url):
+    def worried(self, quiet):
+        """The backup RPC servers are needed: no trustworthy view, a silence that is no longer normal, or an order."""
+        return quiet is None or quiet > 2 or self.d.state == ORDERED
+
+    def due(self, asked): return self.hurry or self.clock() - asked >= BACKUP_EVERY
+
+    def answering(self):
+        """How many RPC servers answered lately. A backup server is asked less often while all is well."""
+        return sum(self.wall() - x < 5 + (BACKUP_EVERY if int(n) >= len(self.c["rpc"]) else 0) for n, x in self.answers.items())
+
+    def poll(self, name, url, backup=False):
+        t = float("-inf")
         while True:
+            while backup and not self.due(t): time.sleep(.1)
             t = self.clock()
             try:
                 tip = rpc(url, "getSlot", [{"commitment": "processed"}])
@@ -224,13 +274,14 @@ class Watcher:
             time.sleep(max(.2, 1 - (self.clock() - t)))
 
     def run(self):
-        self.answers, self.why = {}, {}
-        for i, u in enumerate(self.c["rpc"]): threading.Thread(target=self.poll, args=(str(i), u), daemon=True).start()
+        self.answers, self.why, self.hurry = {}, {}, True
+        main = len(self.c["rpc"]); urls = self.c["rpc"] + self.c.get("rpcBackup", [])
+        for i, u in enumerate(urls): threading.Thread(target=self.poll, args=(str(i), u, i >= main), daemon=True).start()
         self.tell(f"watcher started, mode {self.mode}", mail=False); notify("READY=1"); state = beat = minute = 0
         while True:
             now = self.clock()
             try:
-                q = self.d.silence(now); busy = self.server or self.claim or self.drill or self.d.state != WATCHING or q is None or q > 2
+                q = self.d.silence(now); self.hurry = self.worried(q); busy = self.server or self.claim or self.drill or self.d.state != WATCHING or q is None or q > 2
                 if now - state >= (.5 if busy else 2):       # fewer paid table reads while all is well
                     had = self.claim; self.refresh(); state = now
                     if had and not self.claim: self.reset(); self.refresh(); self.tell("reset: watching again", mail=False)
@@ -240,7 +291,7 @@ class Watcher:
                 if now - beat >= 5:
                     beat = now
                     self.aws.put({"id": "watcher", "at": int(self.wall()), "state": self.d.state, "last_vote": self.seen_vote, "last_vote_at": self.last_vote_at,
-                                  "silence": "unknown" if q is None else f"{q:.1f}", "rpc_live": sum(self.wall() - x < 5 for x in self.answers.values()), "rpc_total": len(self.c["rpc"]), "rpc_errors": "; ".join(f"server {int(k) + 1}: {v}" for k, v in sorted(self.why.items()))})
+                                  "silence": "unknown" if q is None else f"{q:.1f}", "rpc_live": self.answering(), "rpc_total": len(urls), "rpc_errors": "; ".join(f"server {int(k) + 1}: {v}" for k, v in sorted(self.why.items()))})
                 if now - minute >= 60: minute = now; self.aws.alive()
                 notify("WATCHDOG=1")
             except Exception as e: print("error:", repr(e)[:400], flush=True); time.sleep(.5)

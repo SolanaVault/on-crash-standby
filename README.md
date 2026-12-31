@@ -101,8 +101,22 @@ After a takeover the emergency server is a normal Firedancer validator, but with
 fees and no bundle tips. Not seen in a test yet: a real crash with the standard
 image, a leader turn on the emergency server, and an epoch change during a takeover.
 
+## RPC servers
+A takeover needs two RPC servers that are up to date and agree. If fewer are, the countdown starts again from zero, so
+with only two servers one hiccup delays a takeover. Use three or more, from different providers.
+
+The watcher sends every server in `rpc` two requests per second, about 5 million requests a month each. Put servers with a
+paid or limited plan in `rpcBackup` instead: they are asked every 30 seconds while all is well (about 175,000 requests a month),
+and every second as soon as votes are missing for 2 seconds or too few of the others are up to date.
+
+    "rpc": ["https://api.mainnet-beta.solana.com", "<ANOTHER_PUBLIC_RPC_URL>"],
+    "rpcBackup": ["<PRIVATE_RPC_URL_1>", "<PRIVATE_RPC_URL_2>"],
+
+Run `./ocs deploy` after a change. URLs with an API key are stored in your AWS account, in the settings of the watcher and
+the emergency server. Do not limit such a key to the IP address of your validator: the requests come from AWS.
+
 ## Every day
-`./ocs status` and `./ocs log` show what is going on. **Run `./ocs pause 2h` before you restart or move your validator**,
+`./ocs status` and `./ocs log` show what is going on. During an outage the log also says why a countdown restarted. **Run `./ocs pause 2h` before you restart or move your validator**,
 and stop the guard (`systemctl stop ocs-guard`) if votes will be missing for more than 30 seconds.
 
 **With [on-demand-standby](https://github.com/SolanaVault/on-demand-standby) (`ods`):** set `OCS_PAUSE_CMD` (`ocs pause hold`) and
@@ -135,7 +149,7 @@ on a disk: [svi](https://github.com/SolanaVault/sealed-validator-identity) can s
 Always: one t4g.nano with a public address, a small table, one secret, one alarm; about 11 dollars a month. In an
 emergency or drill: a server with 96 vCPUs, billed per second while it runs. In Frankfurt (December 2026) an i7i.24xlarge
 costs $10.80 an hour, plus an estimated $4-8 an hour for traffic while it votes. A drill costs an estimated $1-2, an
-image build less. Check today's prices for `instanceTypes` in your region. `maxOrdersPerDay` limits the orders, and a server without a claim deletes itself after an hour.
+image build less. Check today's prices for `instanceTypes` in your region. `maxOrdersPerDay` limits the orders (an order cancelled within two minutes, because the votes came back, does not count; at most 20 of those a day), and a server without a claim deletes itself after an hour.
 
 ## Parts
 | Folder | What |
