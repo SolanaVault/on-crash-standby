@@ -34,7 +34,8 @@ is ordered after 5 s and needs longer than 35 s to be ready anyway, so a real cr
 An AWS outage alone does not make the guard drop the key: it drops it when votes stop landing.
 
 ### Known gaps, to be solved or accepted openly
-1. Guard dead or hung: systemd restarts it, and it remembers when the last vote landed. If systemd itself or the whole
+1. Guard dead or hung: systemd restarts it, and it remembers when the last vote landed.
+   Only after a normal stop, or if it was not running when installed, does its clock start again. If systemd itself or the whole
    machine hangs while the validator still sends votes, nothing stops it. Not solved.
 2. A machine that freezes completely and continues later may send a few votes before the guard acts.
 3. If the guard is not installed, nothing stops a primary whose votes do not land but which is still running.

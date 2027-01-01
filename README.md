@@ -73,10 +73,18 @@ You are now in mode `alert`: OCS watches and only sends e-mail.
     ./ocs drill
 
 **5. The guard, on your validator machine.** Without it, OCS cannot know that your own validator has stopped. Fill in an
-[example](guard/) as `/etc/ocs/guard.json` (junk key outside `/home` and `/root`: the guard cannot read those), watch it for a while, then install it:
+[example](guard/) as `/etc/ocs/guard.json` and watch it for a while with `--dry-run`. Then install it:
 
     sudo guard/install.sh --dry-run
     sudo guard/install.sh
+
+**Test the switch to the junk key** the next time your validator runs on its junk identity, for example after a restart:
+
+    sudo guard/install.sh --test-switch
+
+It runs your `to_junk` command the way the service does. If that command fails in an outage, the guard has to kill the
+validator, which then needs a full restart. With Firedancer, set `user` in its configuration file: a service has no login
+user that Firedancer could take instead.
 
 **6. Switch it on.**
 

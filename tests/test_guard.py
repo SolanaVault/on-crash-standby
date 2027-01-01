@@ -85,6 +85,34 @@ class Process(unittest.TestCase):
     def test_guard_killed_midway_keeps_the_clock(self):
         s = self.sim(); time.sleep(1); s.votes = False; time.sleep(1.2); s.p.kill(); s.p.communicate(); s.start()
         t = s.wait("junk", 4); self.assertIsNotNone(t); self.assertLess(t, 1.5)
+    def age(self, s, seconds):
+        f = pathlib.Path(s.d.name) / "state"; f.write_text(" ".join(repr(float(x) - seconds) for x in f.read_text().split()))
+    def stop(self, s): s.p.terminate(); return s.p.communicate(timeout=10)[0]
+    def test_old_time_of_a_dry_run_is_not_used(self):
+        s = self.sim(); self.stop(s); (pathlib.Path(s.d.name) / "state").unlink(missing_ok=True)
+        s.start("--dry-run"); time.sleep(1); self.stop(s); self.assertFalse(s.has("state")); time.sleep(2.2)
+        s.start(); self.assertIsNone(s.wait("junk", 2.5))
+    def test_dry_run_leaves_the_clock_of_the_guard_alone(self):
+        s = self.sim(); time.sleep(.6); self.stop(s); f = pathlib.Path(s.d.name) / "state"; x = f.read_text()
+        s.start("--dry-run"); time.sleep(1); self.stop(s); self.assertEqual(f.read_text(), x)
+    def test_started_long_after_a_normal_stop(self):
+        s = self.sim(); time.sleep(1); self.stop(s); self.age(s, 300); s.start(); self.assertIsNone(s.wait("junk", 3))
+        s.votes = False; self.assertIsNotNone(s.wait("junk", 4))
+    def test_restart_by_hand_in_an_outage_keeps_the_clock(self):
+        s = self.sim(); time.sleep(1); s.votes = False; time.sleep(1.2); self.stop(s); s.start()
+        t = s.wait("junk", 4); self.assertIsNotNone(t); self.assertLess(t, 1.5)
+    def test_guard_that_was_killed_long_ago_gives_the_key_up_at_once(self):      # votes landing now may be those from AWS
+        s = self.sim(); time.sleep(1); s.p.kill(); s.p.communicate(); self.age(s, 300); s.start(); self.assertIsNotNone(s.wait("junk", 1.5))
+    def test_says_why_the_switch_failed(self):
+        s = self.sim(to_junk=["sh", "-c", "echo cannot open log >&2; exit 1"]); s.votes = False; self.assertIsNotNone(s.wait("killed", 5)); time.sleep(.3)
+        self.assertIn("the switch said: cannot open log", self.stop(s))
+    def test_switch_test(self):
+        s = self.sim(to_junk=["sh", "-c", "touch $0/ran; echo no luck; exit 1", "DIR"]); self.stop(s); c = s.d.name + "/c.json"
+        cfg = {**s.cfg, "to_junk": [x.replace("DIR", s.d.name) for x in s.cfg["to_junk"]]}; pathlib.Path(c).write_text(json.dumps(cfg))
+        run = lambda: subprocess.run([sys.executable, str(R / "guard/ocs_guard.py"), c, "--test-switch"], capture_output=True, text=True)
+        p = run(); self.assertEqual(p.returncode, 1); self.assertIn("STAKED", p.stderr); self.assertFalse(s.has("ran"))
+        s.id = "JUNK"; p = run(); self.assertEqual(p.returncode, 1); self.assertIn("no luck", p.stderr); self.assertTrue(s.has("ran"))
+        cfg["to_junk"] = ["sh", "-c", "echo the validator is already running as X; exit 1"]; pathlib.Path(c).write_text(json.dumps(cfg)); self.assertEqual(run().returncode, 0)
     def test_cluster_halt(self): s = self.sim(); time.sleep(1); s.moving = s.votes = False; self.assertIsNone(s.wait("junk", 4))
     def test_already_on_junk_does_nothing(self):
         s = self.sim(to_junk=["false"]); s.id = "JUNK"; s.votes = False; self.assertIsNone(s.wait("killed", 4))

@@ -17,7 +17,7 @@ CPUSchedulingPolicy=rr
 CPUSchedulingPriority=10
 OOMScoreAdjust=-1000
 MemoryDenyWriteExecute=yes
-ProtectHome=yes
+# no ProtectHome: Firedancer refuses to switch if it cannot open its log file, which may be in a home folder
 
 [Install]
 WantedBy=multi-user.target
